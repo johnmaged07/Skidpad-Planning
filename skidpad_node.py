@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import deque
 import json
 import math
+import time
 from typing import Deque, Dict, Optional, Tuple
 
 import numpy as np
@@ -158,13 +159,15 @@ class SkidpadNode(Node):
         # ---- State ----
         self.pose: Optional[Tuple[float, float, float]] = None
         self.odom_stamp: int = 0
+        self.odom_recv_ns: int = 0
         self.odom_history: Deque[Tuple[int, Tuple[float, float, float]]] = deque(maxlen=96)
-        self.cones: Dict[str, Tuple[int, Dict[str, np.ndarray]]] = {}
+        self.cones: Dict[str, Tuple[int, int, Dict[str, np.ndarray]]] = {}
         self.last_clock: int = 0
         self.had_path: bool = False
         self._initialised: bool = False
         self._last_logged_pct: int = -1
         self._logged_complete: bool = False
+        self._warned_clock_mismatch: bool = False
 
         # ---- Subscribers ----
         self.odom_sub = self.create_subscription(
@@ -231,6 +234,7 @@ class SkidpadNode(Node):
 
         self.pose = pose
         self.odom_stamp = timestamp or self.get_clock().now().nanoseconds
+        self.odom_recv_ns = time.monotonic_ns()
         self.odom_history.append((self.odom_stamp, pose))
 
     def _on_cones(self, msg: LandmarkArray, source: str):
@@ -240,7 +244,7 @@ class SkidpadNode(Node):
             return
         cones_dict = landmarks_to_dict(msg, min_probability=self.min_probability)
         t = stamp_ns(msg.header.stamp) or self.get_clock().now().nanoseconds
-        self.cones[source] = (t, cones_dict)
+        self.cones[source] = (t, time.monotonic_ns(), cones_dict)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -249,6 +253,7 @@ class SkidpadNode(Node):
     def _reset(self):
         self.pose = None
         self.odom_stamp = 0
+        self.odom_recv_ns = 0
         self.odom_history.clear()
         self.cones.clear()
         self.pipeline = SkidpadPipeline(self.pipeline_cfg)
@@ -257,8 +262,20 @@ class SkidpadNode(Node):
         self._logged_complete = False
         self._clear_path()
 
-    def _recent(self, now: int, timestamp: int) -> bool:
-        return timestamp > 0 and -200_000_000 <= (now - timestamp) <= self.max_age_ns
+    def _recent(self, now: int, timestamp: int, recv_ns: int = 0) -> bool:
+        if timestamp <= 0:
+            return recv_ns > 0 and (time.monotonic_ns() - recv_ns) <= self.max_age_ns
+        # If node clock (e.g. wall time) and message header.stamp (e.g. /clock sim time)
+        # are in completely different epochs (>60 s apart), check arrival freshness instead.
+        if now > 0 and abs(now - timestamp) > 60_000_000_000:
+            if not self._warned_clock_mismatch:
+                self._warned_clock_mismatch = True
+                self.get_logger().warn(
+                    "Clock epoch mismatch between node clock and message stamp "
+                    "(check use_sim_time). Falling back to arrival-time freshness."
+                )
+            return recv_ns > 0 and (time.monotonic_ns() - recv_ns) <= self.max_age_ns
+        return -200_000_000 <= (now - timestamp) <= self.max_age_ns
 
     def _clear_path(self):
         if not self.had_path:
@@ -282,9 +299,9 @@ class SkidpadNode(Node):
         sources = ["map", "perception"] if self.source == "auto" else [self.source]
         for name in sources:
             snapshot = self.cones.get(name)
-            if snapshot is None or not self._recent(now, snapshot[0]):
+            if snapshot is None or not self._recent(now, snapshot[0], snapshot[1]):
                 continue
-            cones_dict = snapshot[1]
+            cones_dict = snapshot[2]
             if name == "perception":
                 nearest = min(
                     self.odom_history,
@@ -307,7 +324,16 @@ class SkidpadNode(Node):
             self._reset()
         self.last_clock = now
 
-        if now <= 0 or self.pose is None or not self._recent(now, self.odom_stamp):
+        if self.pose is None or not self._recent(now, self.odom_stamp, self.odom_recv_ns):
+            self.status_pub.publish(String(data=json.dumps({
+                "mode": "skidpad",
+                "phase": self.pipeline.phase.value,
+                "source": None,
+                "progress": 0.0,
+                "finished": False,
+                "points": 0,
+                "message": "waiting_for_fresh_map_odometry",
+            }, sort_keys=True)))
             return
 
         vehicle_xy = np.array([self.pose[0], self.pose[1]], dtype=float)
@@ -327,6 +353,15 @@ class SkidpadNode(Node):
             PipelinePhase.TRACKING,
             PipelinePhase.COMPLETE,
         ):
+            self.status_pub.publish(String(data=json.dumps({
+                "mode": "skidpad",
+                "phase": self.pipeline.phase.value,
+                "source": None,
+                "progress": 0.0,
+                "finished": False,
+                "points": 0,
+                "message": "waiting_for_fresh_cones",
+            }, sort_keys=True)))
             return
 
         if cones is None:

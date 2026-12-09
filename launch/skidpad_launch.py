@@ -40,6 +40,8 @@ def generate_launch_description():
                               description="Node update rate (Hz)"),
         DeclareLaunchArgument("frame_id", default_value="map",
                               description="Global coordinate frame ID"),
+        DeclareLaunchArgument("use_sim_time", default_value="true",
+                              description="Use /clock simulation time"),
 
         Node(
             package="skidpad_icp",
@@ -47,6 +49,7 @@ def generate_launch_description():
             name="asurt_skidpad_planner",
             output="screen",
             parameters=[{
+                "use_sim_time": LaunchConfiguration("use_sim_time"),
                 "input_source": LaunchConfiguration("input_source"),
                 "global_cones_topic": LaunchConfiguration("global_cones_topic"),
                 "perception_topic": LaunchConfiguration("perception_topic"),
