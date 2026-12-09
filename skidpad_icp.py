@@ -46,7 +46,7 @@ class ICPConfig:
     tau_max: float = 2.0                     # outlier gate (m)
     min_inlier_count: int = 12
     min_inlier_ratio: float = 0.3
-    residual_threshold: float = 0.35         # max mean residual to accept (m)
+    residual_threshold: float = 0.65         # max mean residual to accept (m)
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +602,9 @@ def run_registration(
 ) -> ICPResult:
     """
     Pure 2D ICP registration from coarse seed T0 (no RANSAC thread).
+    Uses coarse-to-fine outlier gating (6m -> 3m -> tau_max) across a small set
+    of longitudinal entry offsets (plus centroid alignment for full maps) so
+    pure ICP escapes local minima when the car spawns offset from (-entry_length, 0).
 
     Parameters
     ----------
@@ -617,18 +620,53 @@ def run_registration(
     if cfg is None:
         cfg = ICPConfig()
 
-    if initial_R is not None and initial_t is not None:
-        R0, t0 = initial_R.copy(), initial_t.copy()
-    else:
-        R0, t0 = compute_coarse_seed(
-            vehicle_position, vehicle_heading, entry_length=cfg.entry_length
-        )
-
-    return refine_with_icp(
-        template_cones, slam_cones,
-        R0, t0,
-        cfg,
+    R0, t0 = compute_coarse_seed(
+        vehicle_position, vehicle_heading, entry_length=cfg.entry_length
     )
+
+    seeds = []
+    if initial_R is not None and initial_t is not None:
+        seeds.append((initial_R.copy(), initial_t.copy()))
+    seeds.append((R0.copy(), t0.copy()))
+    for dx in (-3.0, 3.0, -6.0, 6.0, -10.0, 10.0):
+        seeds.append((R0.copy(), t0 - R0 @ np.array([dx, 0.0])))
+    if len(slam_cones) >= 25:
+        t_centroid = slam_cones.mean(axis=0) - R0 @ template_cones.mean(axis=0)
+        seeds.append((R0.copy(), t_centroid))
+
+    stage1_cfg = ICPConfig(
+        entry_length=cfg.entry_length,
+        max_iterations=15,
+        convergence_threshold=cfg.convergence_threshold,
+        tau_max=max(6.0, cfg.tau_max),
+        min_inlier_count=cfg.min_inlier_count,
+        min_inlier_ratio=cfg.min_inlier_ratio,
+        residual_threshold=cfg.residual_threshold,
+    )
+    stage2_cfg = ICPConfig(
+        entry_length=cfg.entry_length,
+        max_iterations=15,
+        convergence_threshold=cfg.convergence_threshold,
+        tau_max=max(3.0, cfg.tau_max),
+        min_inlier_count=cfg.min_inlier_count,
+        min_inlier_ratio=cfg.min_inlier_ratio,
+        residual_threshold=cfg.residual_threshold,
+    )
+
+    best: Optional[ICPResult] = None
+    for R_seed, t_seed in seeds:
+        res = refine_with_icp(template_cones, slam_cones, R_seed, t_seed, stage1_cfg)
+        res = refine_with_icp(template_cones, slam_cones, res.R, res.t, stage2_cfg)
+        res = refine_with_icp(template_cones, slam_cones, res.R, res.t, cfg)
+
+        score = (int(validate_icp_result(res, cfg)), res.num_inliers, -res.mean_residual)
+        if best is None or score > (int(validate_icp_result(best, cfg)), best.num_inliers, -best.mean_residual):
+            best = res
+        if validate_icp_result(best, cfg) and best.mean_residual < 0.25 and best.inlier_ratio >= 0.8:
+            break
+
+    assert best is not None
+    return best
 
 
 # ---------------------------------------------------------------------------

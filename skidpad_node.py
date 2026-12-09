@@ -178,6 +178,7 @@ class SkidpadNode(Node):
         self._last_logged_pct: int = -1
         self._logged_complete: bool = False
         self._warned_clock_mismatch: bool = False
+        self._last_reg_log_ns: int = 0
 
         # ---- Subscribers ----
         self.odom_sub = self.create_subscription(
@@ -478,6 +479,11 @@ class SkidpadNode(Node):
         # ---- Log milestones ----
         if output.phase == PipelinePhase.VALIDATED:
             self.get_logger().info(f"✓ ICP VALIDATED — {output.message}")
+        elif output.phase == PipelinePhase.REGISTERING:
+            mono_now = time.monotonic_ns()
+            if mono_now - self._last_reg_log_ns > 2_000_000_000:
+                self._last_reg_log_ns = mono_now
+                self.get_logger().info(f"[{output.phase.value}] {output.message}")
         elif output.phase == PipelinePhase.TRACKING and output.segment is not None:
             pct = int(output.progress * 100)
             if pct % 5 == 0 and pct != self._last_logged_pct:
