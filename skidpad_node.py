@@ -124,6 +124,7 @@ class SkidpadNode(Node):
         self.declare_parameter("publish_rate", 20.0)
         self.declare_parameter("publish_without_cones", True)
         self.declare_parameter("encode_curvature_in_z", False)
+        self.declare_parameter("layout", "fs27")
         self.declare_parameter("frame_id", "map")
         self.declare_parameter("base_frame", "base_link")
 
@@ -148,13 +149,18 @@ class SkidpadNode(Node):
         rate_hz = float(self.get_parameter("publish_rate").value)
         self.publish_without_cones = bool(self.get_parameter("publish_without_cones").value)
         self.encode_curvature_in_z = bool(self.get_parameter("encode_curvature_in_z").value)
+        layout = str(self.get_parameter("layout").value).lower()
         self.frame_id = str(self.get_parameter("frame_id").value).lstrip("/")
         self.base_frame = str(self.get_parameter("base_frame").value).lstrip("/")
 
-        # ---- Build EUFS skidpad pipeline ----
+        if layout not in ("fs27", "eufs"):
+            raise ValueError(f"layout must be 'fs27' or 'eufs', got {layout!r}")
+        skid_cfg = SkidpadConfig.eufs() if layout == "eufs" else SkidpadConfig()
+
+        # ---- Build skidpad pipeline ----
         self.pipeline_cfg = PipelineConfig(
-            skidpad=SkidpadConfig(),
-            icp=ICPConfig(),
+            skidpad=skid_cfg,
+            icp=ICPConfig(entry_length=skid_cfg.entry_length),
             slicer=SlicerConfig(lookahead_distance=lookahead),
             min_cones_for_registration=min_cones,
             validation_count=val_count,

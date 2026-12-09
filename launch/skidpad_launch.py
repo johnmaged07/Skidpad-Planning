@@ -42,6 +42,8 @@ def generate_launch_description():
                               description="Node update rate (Hz)"),
         DeclareLaunchArgument("publish_without_cones", default_value="true",
                               description="Publish initial entry path while waiting for ICP validation"),
+        DeclareLaunchArgument("layout", default_value="fs27",
+                              description="Skidpad layout preset: fs27 (Simulation-27) | eufs"),
         DeclareLaunchArgument("frame_id", default_value="map",
                               description="Global coordinate frame ID"),
         DeclareLaunchArgument("use_sim_time", default_value="true",
@@ -54,6 +56,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "use_sim_time": LaunchConfiguration("use_sim_time"),
+                "layout": LaunchConfiguration("layout"),
                 "input_source": LaunchConfiguration("input_source"),
                 "global_cones_topic": LaunchConfiguration("global_cones_topic"),
                 "perception_topic": LaunchConfiguration("perception_topic"),

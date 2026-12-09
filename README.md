@@ -2,6 +2,8 @@
 
 ROS 2 (`ament_python`) node implementing pure 2D ICP prior-map registration and monotonic figure-8 path slicing for the ASURT Formula Student AI stack.
 
+Defaults to the **`Simulation-27` (`Competition2027` / FS-UK D4.1)** skidpad template (`R = 9.125 m`, `16` inner / `13` outer cones, `layout:="fs27"`), with `layout:="eufs"` kept as a fallback preset.
+
 ## Package Contents
 
 - `skidpad_node.py` — ROS 2 node wrapper (`SkidpadNode`)

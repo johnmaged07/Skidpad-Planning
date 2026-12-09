@@ -2,11 +2,19 @@
 """
 skidpad_template.py — Canonical Skidpad Cone & Figure-8 Path Template
 =====================================================================
+Defaults to the ASURT Simulation-27 (Competition2027 / FSUK D4.1) layout:
+  - Mid-lane circle radius: 9.125 m (centres 18.25 m apart at y = ±9.125 m)
+  - Inner cone ring radius: 7.475 m (16 cones around 360°)
+  - Outer cone ring radius: 10.775 m (13 cones on 260° outside arc, 100° crossover open)
+  - Entry/exit cones: ±1.65 m lateral, small orange approach/exit + stop barrier (+25 m)
+  - Big orange timing gate cones: x = ±0.75 m, y = ±3.5 m around crossing (0, 0)
+  - Reference path: (-15, 0) -> (0, 0) -> 2 right CW laps -> 2 left CCW laps -> (+22.5, 0)
+
+Also retains the legacy `layout="eufs"` preset (`circle_radius=7.625 m`, `track_width=3.0 m`).
+
 Provides both:
   1. Object API (`SkidpadTemplate`, `build_template`, `self_check`, colour IDs)
-     used by `Template skidpad eufs csv.py`.
   2. Functional API (`SkidpadConfig`, `generate_cone_map`, `build_skidpad_template`)
-     used by `skidpad_icp.py`, `skidpad_slicer.py`, and `skidpad_pipeline.py`.
 """
 
 from __future__ import annotations
@@ -27,16 +35,31 @@ ORANGE_BIG: int = 3
 
 @dataclass
 class SkidpadConfig:
-    """Geometric parameters matching EUFS / Formula Student skidpad layout."""
-    circle_radius: float = 7.625          # mid-lane circle radius (m)
+    """Geometric parameters (defaults match Simulation-27 Competition2027 FS27 in ROS map frame)."""
+    layout: str = "fs27"                  # "fs27" (Simulation-27 default) or "eufs"
+    circle_radius: float = 9.125          # mid-lane circle radius (m)
     center_distance: float = 18.25        # distance between left & right centres (m)
-    track_width: float = 3.0              # track width between inner & outer rings (m)
-    entry_length: float = 15.0            # entry straight length before x=0 (m)
-    exit_length: float = 15.0             # exit straight length after x=0 (m)
-    n_inner_cones: int = 15               # cones per inner ring
-    n_outer_cones: int = 23               # cones per outer ring
-    straight_cone_spacing: float = 3.0    # spacing along entry/exit straights (m)
+    track_width: float = 3.3              # cone-ring separation: 10.775 - 7.475 (m)
+    entry_length: float = 15.0            # car start distance before crossing x=0 (m)
+    exit_length: float = 22.5             # exit path length after crossing x=0 (m)
+    n_inner_cones: int = 16               # cones per inner ring
+    n_outer_cones: int = 13               # cones per outer ring
+    straight_cone_spacing: float = 3.0    # EUFS straight cone spacing (m)
     path_step: float = 0.10               # waypoint spacing along figure-8 path (m)
+
+    @classmethod
+    def eufs(cls) -> "SkidpadConfig":
+        """Legacy EUFS simulator preset."""
+        return cls(
+            layout="eufs",
+            circle_radius=7.625,
+            center_distance=18.25,
+            track_width=3.0,
+            entry_length=15.0,
+            exit_length=15.0,
+            n_inner_cones=15,
+            n_outer_cones=23,
+        )
 
     @property
     def right_center(self) -> np.ndarray:
@@ -63,26 +86,89 @@ def _circle_ring(center: np.ndarray, radius: float, count: int) -> np.ndarray:
     ])
 
 
-def generate_cone_Array(cfg: SkidpadConfig | None = None) -> np.ndarray:
-    """Generate canonical `(M, 3)` cone array `[x, y, colour_id]`."""
-    if cfg is None:
-        cfg = SkidpadConfig()
+def _generate_fs27_cones(cfg: SkidpadConfig) -> np.ndarray:
+    """
+    Generate canonical `(M, 3)` FS27 cone array `[x, y, colour_id]` in ROS map frame
+    (x forward from crossing x=0, +y left, -y right; matches FakeMAP y-reflection
+    of CARLA/Assets/Maps/Competition2027/skidpad/skidpad_2027_cones.csv).
+    """
+    rc = cfg.right_center   # (0, -9.125)
+    lc = cfg.left_center    # (0, +9.125)
+    r_in = cfg.inner_radius   # 7.475
+    r_out = cfg.outer_radius  # 10.775
+    half_w = 0.5 * cfg.track_width  # 1.65
 
+    blue_pts = []
+    yellow_pts = []
+    orange_small_pts = []
+    orange_big_pts = []
+
+    # Entry blue/yellow pairs at x = -15, -10 (ROS: blue +y left, yellow -y right)
+    for x in (-15.0, -10.0):
+        blue_pts.append([x, +half_w])
+        yellow_pts.append([x, -half_w])
+
+    # Right & left circles (matching generate_dynamic_courses.py with y_ros = -y_carla)
+    for side, centre, carla_arc_start_deg in (
+        ("right", rc, 320.0),
+        ("left", lc, 140.0),
+    ):
+        inner_list = yellow_pts if side == "right" else blue_pts
+        outer_list = blue_pts if side == "right" else yellow_pts
+
+        # Inner ring: 16 cones around 360 deg
+        for i in range(cfg.n_inner_cones):
+            a_carla = 2.0 * np.pi * i / cfg.n_inner_cones
+            inner_list.append([
+                centre[0] + r_in * np.cos(a_carla),
+                centre[1] - r_in * np.sin(a_carla),
+            ])
+
+        # Outer ring: 13 cones across 260 deg outside arc (100 deg crossover clear)
+        for i in range(cfg.n_outer_cones):
+            a_carla = np.deg2rad(
+                carla_arc_start_deg + 260.0 * i / max(cfg.n_outer_cones - 1, 1)
+            )
+            outer_list.append([
+                centre[0] + r_out * np.cos(a_carla),
+                centre[1] - r_out * np.sin(a_carla),
+            ])
+
+    # Small orange entry (-20, -17.5) & exit (+10, +15, +20, +25) lane pairs
+    for x in (-20.0, -17.5, 10.0, 15.0, 20.0, 25.0):
+        orange_small_pts.append([x, -half_w])
+        orange_small_pts.append([x, +half_w])
+
+    # Stop barrier small orange cones at exit end x = +25 m
+    for y in (-1.0, 0.0, 1.0):
+        orange_small_pts.append([25.0, y])
+
+    # Big orange timing gate markers around crossing x = 0 (x = ±0.75, y = ±3.5)
+    for x in (-0.75, +0.75):
+        for y in (-3.5, +3.5):
+            orange_big_pts.append([x, y])
+
+    return np.vstack([
+        np.column_stack([np.asarray(blue_pts, dtype=float), np.full(len(blue_pts), BLUE)]),
+        np.column_stack([np.asarray(yellow_pts, dtype=float), np.full(len(yellow_pts), YELLOW)]),
+        np.column_stack([np.asarray(orange_small_pts, dtype=float), np.full(len(orange_small_pts), ORANGE_SMALL)]),
+        np.column_stack([np.asarray(orange_big_pts, dtype=float), np.full(len(orange_big_pts), ORANGE_BIG)]),
+    ])
+
+
+def _generate_eufs_cones(cfg: SkidpadConfig) -> np.ndarray:
+    """Generate legacy EUFS `(M, 3)` cone array `[x, y, colour_id]`."""
     rc = cfg.right_center
     lc = cfg.left_center
     r_in = cfg.inner_radius
     r_out = cfg.outer_radius
     half_w = 0.5 * cfg.track_width
 
-    # Right circle: inner = blue, outer = yellow
     right_inner = _circle_ring(rc, r_in, cfg.n_inner_cones)
     right_outer = _circle_ring(rc, r_out, cfg.n_outer_cones)
-
-    # Left circle: inner = yellow, outer = blue
     left_inner = _circle_ring(lc, r_in, cfg.n_inner_cones)
     left_outer = _circle_ring(lc, r_out, cfg.n_outer_cones)
 
-    # Entry/exit straight lanes (excluding ±entry/exit endpoints reserved for big_orange)
     xs = np.arange(-cfg.entry_length + cfg.straight_cone_spacing,
                    cfg.exit_length,
                    cfg.straight_cone_spacing)
@@ -99,12 +185,20 @@ def generate_cone_Array(cfg: SkidpadConfig | None = None) -> np.ndarray:
     blue_xy = np.vstack([right_inner, left_outer, straight_blue])
     yellow_xy = np.vstack([right_outer, left_inner, straight_yellow])
 
-    cones = np.vstack([
+    return np.vstack([
         np.column_stack([blue_xy, np.full(len(blue_xy), BLUE)]),
         np.column_stack([yellow_xy, np.full(len(yellow_xy), YELLOW)]),
         np.column_stack([big_orange, np.full(len(big_orange), ORANGE_BIG)]),
     ])
-    return cones
+
+
+def generate_cone_Array(cfg: SkidpadConfig | None = None) -> np.ndarray:
+    """Generate canonical `(M, 3)` cone array `[x, y, colour_id]`."""
+    if cfg is None:
+        cfg = SkidpadConfig()
+    if cfg.layout.lower() == "eufs":
+        return _generate_eufs_cones(cfg)
+    return _generate_fs27_cones(cfg)
 
 
 def _cones_xyc_to_map(cones_xyc: np.ndarray) -> Dict[str, np.ndarray]:
@@ -147,10 +241,10 @@ def generate_figure8_path(cfg: SkidpadConfig | None = None) -> np.ndarray:
     lc = cfg.left_center
     r = cfg.circle_radius
 
-    # 1. Entry straight to x = 0 (smoothly blending y from 0 to top of right mid-lane)
+    # 1. Entry straight to x = 0 (y_top_right == 0.0 for FS27 since rc.y=-9.125 and r=9.125)
     n_entry = max(int(round(cfg.entry_length / ds)), 2)
     x_entry = np.linspace(-cfg.entry_length, 0.0, n_entry, endpoint=False)
-    y_top_right = rc[1] + r  # -1.5 m for EUFS (rc=-9.125, r=7.625), 0.0 m if r=9.125
+    y_top_right = rc[1] + r
     u_en = (x_entry + cfg.entry_length) / max(cfg.entry_length, 1e-6)
     y_entry = y_top_right * (3.0 * u_en**2 - 2.0 * u_en**3)
 
@@ -161,7 +255,7 @@ def generate_figure8_path(cfg: SkidpadConfig | None = None) -> np.ndarray:
     x_right = rc[0] + r * np.cos(angles_right)
     y_right = rc[1] + r * np.sin(angles_right)
 
-    # Smooth short crossover bridge if y_top_right != y_bot_left
+    # Smooth crossover bridge only needed when y_top_right != y_bot_left (EUFS)
     y_bot_left = lc[1] - r
     if abs(y_bot_left - y_top_right) > 1e-6:
         bridge_len = abs(y_bot_left - y_top_right) * 2.0
@@ -178,7 +272,7 @@ def generate_figure8_path(cfg: SkidpadConfig | None = None) -> np.ndarray:
     x_left = lc[0] + r * np.cos(angles_left)
     y_left = lc[1] + r * np.sin(angles_left)
 
-    # 4. Exit straight from x = 0 to +exit_length (blending y back to 0)
+    # 4. Exit straight from x = 0 to +exit_length
     n_exit = max(int(round(cfg.exit_length / ds)), 2) + 1
     x_exit = np.linspace(0.0, cfg.exit_length, n_exit, endpoint=True)
     u_ex = x_exit / max(cfg.exit_length, 1e-6)
@@ -287,9 +381,9 @@ def self_check(template: SkidpadTemplate) -> Dict[str, Any]:
     r_out_meas = float(np.mean(np.concatenate([d_right[right_out_mask], d_left[left_out_mask]]))) \
         if (np.any(right_out_mask) or np.any(left_out_mask)) else float("nan")
 
-    circle_mask = np.isin(cones[:, 2], (BLUE, YELLOW))
-    crossing_offset = float(np.linalg.norm(cones[circle_mask, :2].mean(axis=0))) \
-        if np.any(circle_mask) else float("nan")
+    ring_mask = right_in_mask | right_out_mask | left_in_mask | left_out_mask
+    crossing_offset = float(np.linalg.norm(xy[ring_mask].mean(axis=0))) \
+        if np.any(ring_mask) else float("nan")
 
     path_diffs = np.diff(template.path[:, :2], axis=0)
     path_length = float(np.sum(np.linalg.norm(path_diffs, axis=1)))
@@ -302,10 +396,12 @@ def self_check(template: SkidpadTemplate) -> Dict[str, Any]:
     )
 
     return {
+        "layout": cfg.layout,
         "total_cones": int(len(cones)),
         "unique_xy_cones": int(len(unique_xy)),
         "blue_cones": int(np.sum(cones[:, 2] == BLUE)),
         "yellow_cones": int(np.sum(cones[:, 2] == YELLOW)),
+        "orange_small_cones": int(np.sum(cones[:, 2] == ORANGE_SMALL)),
         "big_orange_cones": int(np.sum(cones[:, 2] == ORANGE_BIG)),
         "crossing_offset_m": round(crossing_offset, 6),
         "inner_ring_radius_m": round(r_in_meas, 4),
