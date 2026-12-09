@@ -121,7 +121,10 @@ class SkidpadNode(Node):
         self.declare_parameter("min_cones", 14)
         self.declare_parameter("validation_count", 3)
         self.declare_parameter("lookahead_distance", 25.0)
-        self.declare_parameter("publish_rate", 20.0)
+        self.declare_parameter("publish_rate", 40.0)
+        self.declare_parameter("publish_stride", 5)
+        self.declare_parameter("marker_rate_hz", 10.0)
+        self.declare_parameter("publish_on_odom", True)
         self.declare_parameter("publish_without_cones", True)
         self.declare_parameter("encode_curvature_in_z", False)
         self.declare_parameter("layout", "fs27")
@@ -147,6 +150,11 @@ class SkidpadNode(Node):
         val_count = int(self.get_parameter("validation_count").value)
         lookahead = float(self.get_parameter("lookahead_distance").value)
         rate_hz = float(self.get_parameter("publish_rate").value)
+        self.publish_stride = max(1, int(self.get_parameter("publish_stride").value))
+        marker_rate = max(1.0, float(self.get_parameter("marker_rate_hz").value))
+        self.marker_period_ns = int(1e9 / marker_rate)
+        self.publish_on_odom = bool(self.get_parameter("publish_on_odom").value)
+        self.min_publish_period_ns = int(1e9 / max(rate_hz, 1.0))
         self.publish_without_cones = bool(self.get_parameter("publish_without_cones").value)
         self.encode_curvature_in_z = bool(self.get_parameter("encode_curvature_in_z").value)
         layout = str(self.get_parameter("layout").value).lower()
@@ -185,6 +193,8 @@ class SkidpadNode(Node):
         self._logged_complete: bool = False
         self._warned_clock_mismatch: bool = False
         self._last_reg_log_ns: int = 0
+        self._last_path_pub_ns: int = 0
+        self._last_marker_pub_ns: int = 0
 
         # ---- Subscribers ----
         self.odom_sub = self.create_subscription(
@@ -261,6 +271,11 @@ class SkidpadNode(Node):
         self.odom_stamp = timestamp or self.get_clock().now().nanoseconds
         self.odom_recv_ns = time.monotonic_ns()
         self.odom_history.append((self.odom_stamp, pose))
+
+        # Trigger immediate path slicing on new /odom during TRACKING to eliminate timer lag
+        if self.publish_on_odom and self.pipeline.phase == PipelinePhase.TRACKING:
+            if (self.odom_recv_ns - self._last_path_pub_ns) >= self.min_publish_period_ns:
+                self._tick()
 
     def _on_cones(self, msg: LandmarkArray, source: str):
         clean_frame = msg.header.frame_id.lstrip("/")
@@ -449,6 +464,15 @@ class SkidpadNode(Node):
             vehicle_heading=vehicle_heading,
         )
 
+        # Immediately slice the first TRACKING segment on the VALIDATED tick (zero gap)
+        if output.phase == PipelinePhase.VALIDATED:
+            self.get_logger().info(f"✓ ICP VALIDATED — {output.message}")
+            output = self.pipeline.update(
+                slam_cones=cones,
+                vehicle_xy=vehicle_xy,
+                vehicle_heading=vehicle_heading,
+            )
+
         # ---- Publish progress & completion ----
         finished = output.phase == PipelinePhase.COMPLETE
         self.progress_pub.publish(Float64(data=float(output.progress)))
@@ -462,7 +486,7 @@ class SkidpadNode(Node):
                 self.get_logger().info("✓ FIGURE-8 COMPLETE — skidpad finished! Stopping.")
             return
 
-        # During REGISTERING / VALIDATED before TRACKING, publish seed entry path if enabled
+        # During REGISTERING / INITIALISED before TRACKING, publish seed entry path if enabled
         segment_to_publish = output.segment
         if (
             (segment_to_publish is None or len(segment_to_publish) == 0)
@@ -479,13 +503,14 @@ class SkidpadNode(Node):
         if segment_to_publish is not None and len(segment_to_publish) > 0:
             path_msg = self._segment_to_path_msg(segment_to_publish)
             self._publish_path_msg(path_msg)
-            self._publish_marker(path_msg)
+            self._last_path_pub_ns = time.monotonic_ns()
+            if (self._last_path_pub_ns - self._last_marker_pub_ns) >= self.marker_period_ns:
+                self._publish_marker(path_msg)
+                self._last_marker_pub_ns = self._last_path_pub_ns
             self.had_path = True
 
         # ---- Log milestones ----
-        if output.phase == PipelinePhase.VALIDATED:
-            self.get_logger().info(f"✓ ICP VALIDATED — {output.message}")
-        elif output.phase == PipelinePhase.REGISTERING:
+        if output.phase == PipelinePhase.REGISTERING:
             mono_now = time.monotonic_ns()
             if mono_now - self._last_reg_log_ns > 2_000_000_000:
                 self._last_reg_log_ns = mono_now
@@ -501,24 +526,35 @@ class SkidpadNode(Node):
     def _segment_to_path_msg(self, segment: np.ndarray) -> Path:
         """
         Convert an (L, 4) [x, y, psi, kappa] segment to nav_msgs/Path.
-        Heading psi is encoded in pose.orientation; pose.position.z is 0.0
-        (or kappa if encode_curvature_in_z=True).
+        Downsamples by publish_stride (keeping the final endpoint) to match
+        ASURT ~0.5 m spacing and minimize PoseStamped serialization latency.
         """
+        if self.publish_stride > 1 and len(segment) > self.publish_stride:
+            sampled = segment[::self.publish_stride]
+            if not np.array_equal(sampled[-1], segment[-1]):
+                sampled = np.vstack([sampled, segment[-1:]])
+        else:
+            sampled = segment
+
         path_msg = Path()
         path_msg.header.stamp = self._current_stamp()
         path_msg.header.frame_id = self.frame_id
+        header = path_msg.header
+        z_in_pose = self.encode_curvature_in_z
 
-        for wp in segment:
+        poses = []
+        for wp in sampled:
             ps = PoseStamped()
-            ps.header = path_msg.header
+            ps.header = header
             ps.pose.position.x = float(wp[0])
             ps.pose.position.y = float(wp[1])
-            ps.pose.position.z = float(wp[3]) if self.encode_curvature_in_z else 0.0
+            ps.pose.position.z = float(wp[3]) if z_in_pose else 0.0
 
             half_yaw = float(wp[2]) / 2.0
             ps.pose.orientation.z = math.sin(half_yaw)
             ps.pose.orientation.w = math.cos(half_yaw)
-            path_msg.poses.append(ps)
+            poses.append(ps)
+        path_msg.poses = poses
 
         return path_msg
 
