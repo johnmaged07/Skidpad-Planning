@@ -120,15 +120,9 @@ class MonotonicSlicer:
         if new_progress >= self.progress_index - backward_margin:
             self.progress_index = max(new_progress, self.progress_index)
 
-        # --- Compute lookahead end index ---
-        lookahead_end = self.progress_index
-        distance_covered = 0.0
-        while lookahead_end < n - 1 and distance_covered < self.cfg.lookahead_distance:
-            lookahead_end += 1
-            distance_covered = (
-                self.cumulative_distance[lookahead_end]
-                - self.cumulative_distance[self.progress_index]
-            )
+        # --- Compute lookahead end index via O(log N) binary search ---
+        target_dist = self.cumulative_distance[self.progress_index] + self.cfg.lookahead_distance
+        lookahead_end = int(np.searchsorted(self.cumulative_distance, target_dist, side="left"))
 
         # Ensure minimum segment length
         lookahead_end = max(lookahead_end, self.progress_index + self.cfg.min_waypoints)

@@ -195,6 +195,7 @@ class SkidpadNode(Node):
         self._last_reg_log_ns: int = 0
         self._last_path_pub_ns: int = 0
         self._last_marker_pub_ns: int = 0
+        self._last_reg_cone_token: Tuple[Optional[str], int, int] = (None, -1, -1)
 
         # ---- Subscribers ----
         self.odom_sub = self.create_subscription(
@@ -231,7 +232,9 @@ class SkidpadNode(Node):
         self.finished_pub = self.create_publisher(Bool, "/skidpad/finished", 10)
 
         # ---- Timer loop ----
-        self.timer = self.create_timer(1.0 / max(rate_hz, 1.0), self._tick)
+        self.timer = self.create_timer(
+            1.0 / max(rate_hz, 1.0), lambda: self._tick(from_timer=True)
+        )
         self.get_logger().info(
             f"Skidpad ICP node running at {rate_hz} Hz -> publishing {path_topic}"
         )
@@ -275,7 +278,7 @@ class SkidpadNode(Node):
         # Trigger immediate path slicing on new /odom during TRACKING to eliminate timer lag
         if self.publish_on_odom and self.pipeline.phase == PipelinePhase.TRACKING:
             if (self.odom_recv_ns - self._last_path_pub_ns) >= self.min_publish_period_ns:
-                self._tick()
+                self._tick(from_timer=False)
 
     def _on_cones(self, msg: LandmarkArray, source: str):
         clean_frame = msg.header.frame_id.lstrip("/")
@@ -319,6 +322,10 @@ class SkidpadNode(Node):
         self._initialised = False
         self._last_logged_pct = -1
         self._logged_complete = False
+        self._last_reg_log_ns = 0
+        self._last_path_pub_ns = 0
+        self._last_marker_pub_ns = 0
+        self._last_reg_cone_token = (None, -1, -1)
         self._clear_path()
 
     def _recent(self, now: int, timestamp: int, recv_ns: int = 0) -> bool:
@@ -359,7 +366,9 @@ class SkidpadNode(Node):
         self.marker_pub.publish(MarkerArray(markers=[marker]))
         self.had_path = False
 
-    def _get_fresh_cones(self, now: int) -> Tuple[Optional[str], Optional[Dict[str, np.ndarray]]]:
+    def _get_fresh_cones(
+        self, now: int
+    ) -> Tuple[Optional[str], Optional[Dict[str, np.ndarray]], Tuple[Optional[str], int, int]]:
         sources = ["map", "perception"] if self.source == "auto" else [self.source]
         for name in sources:
             snapshot = self.cones.get(name)
@@ -375,8 +384,8 @@ class SkidpadNode(Node):
                 if nearest is None or abs(nearest[0] - snapshot[0]) > 180_000_000:
                     continue
                 cones_dict = transform_cones_to_map(cones_dict, nearest[1])
-            return name, cones_dict
-        return None, None
+            return name, cones_dict, (name, snapshot[0], snapshot[1])
+        return None, None, (None, -1, -1)
 
     def _initial_seed_segment(self) -> Optional[np.ndarray]:
         """Return entry straight waypoints from coarse seed T0 before ICP locks."""
@@ -407,7 +416,15 @@ class SkidpadNode(Node):
     # Main loop
     # ------------------------------------------------------------------
 
-    def _tick(self):
+    def _tick(self, from_timer: bool = False):
+        if (
+            from_timer
+            and self.publish_on_odom
+            and self.pipeline.phase == PipelinePhase.TRACKING
+            and (time.monotonic_ns() - self._last_path_pub_ns) < self.min_publish_period_ns
+        ):
+            return
+
         now = self.get_clock().now().nanoseconds
         if self.last_clock and now < self.last_clock - 100_000_000:
             self._reset()
@@ -432,7 +449,7 @@ class SkidpadNode(Node):
                 f"heading {math.degrees(vehicle_heading):.1f}°"
             )
 
-        chosen_source, cones = self._get_fresh_cones(now)
+        chosen_source, cones, cone_token = self._get_fresh_cones(now)
         if cones is None and self.pipeline.phase not in (
             PipelinePhase.TRACKING,
             PipelinePhase.COMPLETE,
@@ -442,6 +459,7 @@ class SkidpadNode(Node):
                 if seed_seg is not None and len(seed_seg) > 0:
                     path_msg = self._segment_to_path_msg(seed_seg)
                     self._publish_path_msg(path_msg)
+                    self._last_path_pub_ns = time.monotonic_ns()
                     self._publish_marker(path_msg)
                     self.had_path = True
                     self._publish_status(
@@ -454,6 +472,24 @@ class SkidpadNode(Node):
                 "waiting_for_fresh_cones",
             )
             return
+
+        # Skip redundant ICP runs when cone snapshot hasn't changed during registration,
+        # while still refreshing the initial seed path if publish_without_cones is enabled.
+        if (
+            self.pipeline.phase in (PipelinePhase.INITIALISED, PipelinePhase.REGISTERING)
+            and cone_token == self._last_reg_cone_token
+        ):
+            if self.publish_without_cones:
+                seed_seg = self._initial_seed_segment()
+                if seed_seg is not None and len(seed_seg) > 0:
+                    path_msg = self._segment_to_path_msg(seed_seg)
+                    self._publish_path_msg(path_msg)
+                    self._last_path_pub_ns = time.monotonic_ns()
+                    self.had_path = True
+            return
+
+        if self.pipeline.phase in (PipelinePhase.INITIALISED, PipelinePhase.REGISTERING):
+            self._last_reg_cone_token = cone_token
 
         if cones is None:
             cones = {"all": np.zeros((0, 2), dtype=float)}

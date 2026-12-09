@@ -29,6 +29,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial import KDTree
+from scipy.spatial.distance import cdist
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +474,17 @@ def compute_transform_svd(
     return R, t
 
 
+def _nearest_template_matches(
+    transformed_template: np.ndarray,
+    slam_cones: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Find nearest template cone index and Euclidean distance for each SLAM cone via cdist."""
+    dist_mat = cdist(slam_cones, transformed_template)
+    tpl_indices = np.argmin(dist_mat, axis=1)
+    distances = dist_mat[np.arange(len(slam_cones)), tpl_indices]
+    return distances, tpl_indices
+
+
 def refine_with_icp(
     template_cones: np.ndarray,
     slam_cones: np.ndarray,
@@ -502,7 +514,7 @@ def refine_with_icp(
     iterations_run = 0
 
     transformed = apply_transform(template_cones, R_cum, t_cum)
-    distances, tpl_indices = KDTree(transformed).query(slam_cones)
+    distances, tpl_indices = _nearest_template_matches(transformed, slam_cones)
 
     for iteration in range(cfg.max_iterations):
         iterations_run = iteration + 1
@@ -534,7 +546,7 @@ def refine_with_icp(
 
         # Re-evaluate correspondences at the updated pose
         transformed = apply_transform(template_cones, R_cum, t_cum)
-        distances, tpl_indices = KDTree(transformed).query(slam_cones)
+        distances, tpl_indices = _nearest_template_matches(transformed, slam_cones)
 
         inlier_mask = distances < cfg.tau_max
         n_inliers = int(np.sum(inlier_mask))
