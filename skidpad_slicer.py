@@ -75,14 +75,19 @@ class MonotonicSlicer:
         self.path = path_xypk
         self.cfg = cfg
         self.progress_index: int = 0
+        self._rebuild_arc_length()
 
-        # Pre-compute cumulative arc-length for lookahead calculation
+    def _rebuild_arc_length(self) -> None:
         diffs = np.diff(self.path[:, :2], axis=0)
         seg_lengths = np.linalg.norm(diffs, axis=1)
         self.cumulative_distance = np.concatenate([[0.0], np.cumsum(seg_lengths)])
-
-        # Approximate spacing between waypoints
         self.mean_spacing = float(np.mean(seg_lengths)) if len(seg_lengths) > 0 else 0.1
+
+    def update_path(self, new_path_xypk: np.ndarray) -> None:
+        """Replace path after a progressive ICP refinement while keeping progress monotonic."""
+        self.path = new_path_xypk
+        self.progress_index = min(self.progress_index, max(len(self.path) - 1, 0))
+        self._rebuild_arc_length()
 
     def update(self, vehicle_xy: np.ndarray) -> np.ndarray:
         """
@@ -145,6 +150,18 @@ class MonotonicSlicer:
 # Transform + Slice convenience function
 # ---------------------------------------------------------------------------
 
+def transform_path(
+    template_path_xypk: np.ndarray,
+    icp_result: ICPResult,
+) -> np.ndarray:
+    """Transform `(N, 4)` [x, y, psi, kappa] template path into SLAM frame."""
+    path_xy_slam = apply_transform(template_path_xypk[:, :2], icp_result.R, icp_result.t)
+    theta = icp_result.transform_angle()
+    psi_slam = template_path_xypk[:, 2] + theta
+    kappa = template_path_xypk[:, 3]
+    return np.column_stack([path_xy_slam, psi_slam, kappa])
+
+
 def transform_and_slice(
     template_path_xypk: np.ndarray,
     icp_result: ICPResult,
@@ -173,18 +190,7 @@ def transform_and_slice(
     slicer : the MonotonicSlicer instance (pass back on next call).
     """
     if slicer is None:
-        # Transform path xy
-        path_xy_slam = apply_transform(template_path_xypk[:, :2], icp_result.R, icp_result.t)
-
-        # Transform heading: add the rotation angle
-        theta = icp_result.transform_angle()
-        psi_slam = template_path_xypk[:, 2] + theta
-
-        # Curvature is invariant under rigid transforms
-        kappa = template_path_xypk[:, 3]
-
-        path_slam = np.column_stack([path_xy_slam, psi_slam, kappa])
-        slicer = MonotonicSlicer(path_slam, slicer_cfg)
+        slicer = MonotonicSlicer(transform_path(template_path_xypk, icp_result), slicer_cfg)
 
     segment = slicer.update(vehicle_xy)
     return segment, slicer

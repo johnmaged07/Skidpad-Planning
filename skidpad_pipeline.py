@@ -33,6 +33,7 @@ from skidpad_icp import (
     ICPResult,
     apply_transform,
     compute_coarse_seed,
+    refine_with_icp,
     run_registration,
     validate_icp_result,
 )
@@ -40,6 +41,7 @@ from skidpad_slicer import (
     MonotonicSlicer,
     SlicerConfig,
     transform_and_slice,
+    transform_path,
 )
 
 
@@ -59,6 +61,21 @@ class PipelineConfig:
     slicer: SlicerConfig = field(default_factory=SlicerConfig)
     min_cones_for_registration: int = 14
     validation_count: int = 3
+    progressive_refine: bool = True
+    refine_min_new_cones: int = 5
+    refine_max_progress: float = 0.35
+    refine_freeze_cones: int = 60
+    refine_max_shift_m: float = 1.5
+    refine_max_angle_deg: float = 10.0
+
+
+def _extract_all_cones(slam_cones: Dict[str, np.ndarray]) -> np.ndarray:
+    all_cones = slam_cones.get("all", np.zeros((0, 2)))
+    if all_cones.ndim == 2 and len(all_cones) > 0:
+        return all_cones
+    parts = [v for v in slam_cones.values()
+             if isinstance(v, np.ndarray) and v.ndim == 2 and v.shape[1] == 2]
+    return np.vstack(parts) if parts else np.zeros((0, 2))
 
 
 @dataclass
@@ -89,6 +106,8 @@ class SkidpadPipeline:
         self.slicer: Optional[MonotonicSlicer] = None
         self.validation_hits: int = 0
         self.last_icp: Optional[ICPResult] = None
+        self._last_refine_cone_count: int = 0
+        self._last_refine_attempt_count: int = 0
 
     def initialise(self, vehicle_xy: np.ndarray, vehicle_heading: float) -> None:
         self.initial_position = vehicle_xy.copy()
@@ -100,6 +119,8 @@ class SkidpadPipeline:
         self.phase = PipelinePhase.INITIALISED
         self.validation_hits = 0
         self.slicer = None
+        self._last_refine_cone_count = 0
+        self._last_refine_attempt_count = 0
 
     def update(
         self,
@@ -121,16 +142,14 @@ class SkidpadPipeline:
                 "PATH COMPLETE — figure-8 finished. Stop.",
             )
 
-        # Phase 4: tracking
+        # Phase 4: tracking (with bounded Lap-1 progressive refinement as SLAM discovers cones)
         if self.phase == PipelinePhase.TRACKING:
+            all_cones = _extract_all_cones(slam_cones)
+            self._maybe_refine_tracking(all_cones)
             return self._do_tracking(vehicle_xy)
 
         # Count available cones
-        all_cones = slam_cones.get("all", np.zeros((0, 2)))
-        if all_cones.ndim != 2 or len(all_cones) == 0:
-            parts = [v for v in slam_cones.values()
-                     if isinstance(v, np.ndarray) and v.ndim == 2 and v.shape[1] == 2]
-            all_cones = np.vstack(parts) if parts else np.zeros((0, 2))
+        all_cones = _extract_all_cones(slam_cones)
 
         if len(all_cones) < self.cfg.min_cones_for_registration:
             return PipelineOutput(
@@ -162,6 +181,8 @@ class SkidpadPipeline:
             if self.validation_hits >= self.cfg.validation_count:
                 self.phase = PipelinePhase.TRACKING
                 self.slicer = None
+                self._last_refine_cone_count = len(all_cones)
+                self._last_refine_attempt_count = len(all_cones)
                 return PipelineOutput(
                     None, PipelinePhase.VALIDATED, result, 0.0,
                     f"ICP VALIDATED ({self.validation_hits} passes). "
@@ -181,6 +202,49 @@ class SkidpadPipeline:
                 f"Residual: {result.mean_residual:.3f} m, "
                 f"Inliers: {result.num_inliers}",
             )
+
+    def _maybe_refine_tracking(self, all_cones: np.ndarray) -> None:
+        """Run one fast warm-started ICP polish pass on Lap 1 when SLAM discovers new cones."""
+        if (
+            not self.cfg.progressive_refine
+            or self.slicer is None
+            or self.R is None
+            or self.t is None
+            or self.slicer.progress_fraction >= self.cfg.refine_max_progress
+            or self._last_refine_cone_count >= self.cfg.refine_freeze_cones
+        ):
+            return
+
+        n_cones = len(all_cones)
+        if n_cones < self._last_refine_attempt_count + self.cfg.refine_min_new_cones:
+            return
+        self._last_refine_attempt_count = n_cones
+
+        refined = refine_with_icp(
+            self.cone_map["all"], all_cones, self.R, self.t, self.cfg.icp
+        )
+        if not validate_icp_result(refined, self.cfg.icp):
+            return
+
+        prev_inliers = self.last_icp.num_inliers if self.last_icp is not None else 0
+        if refined.num_inliers < prev_inliers:
+            return
+
+        shift_delta = float(np.linalg.norm(refined.t - self.t))
+        cur_angle = float(np.arctan2(self.R[1, 0], self.R[0, 0]))
+        new_angle = refined.transform_angle()
+        angle_delta = abs(float((new_angle - cur_angle + np.pi) % (2.0 * np.pi) - np.pi))
+        if (
+            shift_delta > self.cfg.refine_max_shift_m
+            or angle_delta > np.deg2rad(self.cfg.refine_max_angle_deg)
+        ):
+            return
+
+        self.R = refined.R
+        self.t = refined.t
+        self.last_icp = refined
+        self._last_refine_cone_count = n_cones
+        self.slicer.update_path(transform_path(self.template_path, refined))
 
     def _do_tracking(self, vehicle_xy: np.ndarray) -> PipelineOutput:
         icp_result = ICPResult(
