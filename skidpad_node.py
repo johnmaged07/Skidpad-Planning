@@ -474,7 +474,7 @@ class SkidpadNode(Node):
             return
 
         # Skip redundant ICP runs when cone snapshot hasn't changed during registration,
-        # while still refreshing the initial seed path if publish_without_cones is enabled.
+        # while still refreshing the initial seed path, markers, and status.
         if (
             self.pipeline.phase in (PipelinePhase.INITIALISED, PipelinePhase.REGISTERING)
             and cone_token == self._last_reg_cone_token
@@ -485,7 +485,15 @@ class SkidpadNode(Node):
                     path_msg = self._segment_to_path_msg(seed_seg)
                     self._publish_path_msg(path_msg)
                     self._last_path_pub_ns = time.monotonic_ns()
+                    if (self._last_path_pub_ns - self._last_marker_pub_ns) >= self.marker_period_ns:
+                        self._publish_marker(path_msg)
+                        self._last_marker_pub_ns = self._last_path_pub_ns
                     self.had_path = True
+                    self._publish_status(
+                        PipelinePhase.REGISTERING.value, chosen_source, 0.0, False,
+                        len(path_msg.poses),
+                        f"Waiting for cones ({len(cones['all'])}/{self.pipeline_cfg.min_cones_for_registration})",
+                    )
             return
 
         if self.pipeline.phase in (PipelinePhase.INITIALISED, PipelinePhase.REGISTERING):
