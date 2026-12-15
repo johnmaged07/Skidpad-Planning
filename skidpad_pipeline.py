@@ -33,6 +33,7 @@ from skidpad_icp import (
     ICPResult,
     apply_transform,
     compute_coarse_seed,
+    filter_slam_cones,
     refine_with_icp,
     run_registration,
     validate_icp_result,
@@ -221,7 +222,7 @@ class SkidpadPipeline:
         self._last_refine_attempt_count = n_cones
 
         refined = refine_with_icp(
-            self.cone_map["all"], all_cones, self.R, self.t, self.cfg.icp
+            self.cone_map["all"], filter_slam_cones(all_cones), self.R, self.t, self.cfg.icp
         )
         if not validate_icp_result(refined, self.cfg.icp):
             return
